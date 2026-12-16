@@ -1,6 +1,6 @@
 cask "cmux" do
-  version "0.64.25"
-  sha256 "0afb2f8ff9bfef10f03e61ff12e65ce02dbca5c96cb9047118e13483ac5b08ad"
+  version "2.0.0"
+  sha256 "d7ba754b78b89b7cfbb52f4b98cfe8308f72e9f80b9c1df9f99692bae8de016d"
 
   url "https://github.com/manaflow-ai/cmux/releases/download/v#{version}/cmux-macos.dmg"
   name "cmux"
@@ -12,7 +12,7 @@ cask "cmux" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "cmux.app"
   binary "#{appdir}/cmux.app/Contents/Resources/bin/cmux"
