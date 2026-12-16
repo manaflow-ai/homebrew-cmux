@@ -1,0 +1,66 @@
+name: cmux 2.0.0 Homebrew smoke
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths: ['.github/workflows/brew-smoke.yml']
+permissions: {}
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'manaflow-ai/homebrew-cmux' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'test/brew-200-ea1482a9-once' &&
+      github.event.pull_request.changed_files == 1 &&
+      github.actor == 'teamleaderleo' && github.run_attempt == 1
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - name: Install tap PR 14 and check Stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          ! command -v cmux || exit 1
+          root=$(mktemp -d "$RUNNER_TEMP/cmux.XXXXXX")
+          mkdir "$root/Applications"
+          export HOMEBREW_CACHE="$root/cache"
+          brew tap manaflow-ai/cmux https://github.com/manaflow-ai/homebrew-cmux.git
+          tap=$(brew --repository manaflow-ai/cmux)
+          git -C "$tap" fetch --depth=1 origin ea1482a9e996023fc668fb49b5752fecad1def3f
+          git -C "$tap" checkout --detach FETCH_HEAD
+          echo "3b5922c809d15cdfd731418703e8adbe5602555a49b7fe9d2c058c9895a6cbac  $tap/Casks/cmux.rb" | shasum -a 256 -c -
+          cask=manaflow-ai/cmux/cmux
+          brew install --cask --appdir="$root/Applications" "$cask"
+          echo "d7ba754b78b89b7cfbb52f4b98cfe8308f72e9f80b9c1df9f99692bae8de016d  $(brew --cache --cask "$cask")" | shasum -a 256 -c -
+          app=$(cd "$root/Applications/cmux.app" && pwd -P)
+          cli=$(command -v cmux)
+          [[ -L "$cli" && "$cli" -ef "$app/Contents/Resources/bin/cmux" ]]
+          ls -l "$cli"
+          lipo "$app/Contents/MacOS/cmux" -verify_arch arm64 x86_64
+          lipo "$cli" -verify_arch arm64 x86_64
+          cmux --version | tee "$root/version"
+          grep -Eq '(^|[^0-9.])2\.0\.0([^0-9.]|$)' "$root/version"
+          plist() { plutil -extract "$1" raw -o - "$app/Contents/Info.plist"; }
+          [[ $(plist CFBundleIdentifier) == com.cmuxterm.app ]]
+          [[ $(plist CFBundleShortVersionString) == 2.0.0 && $(plist CFBundleVersion) == 117 ]]
+          [[ $(plist SUFeedURL) == https://github.com/manaflow-ai/cmux/releases/latest/download/appcast.xml ]]
+          curl -fsSL --max-time 30 "$(plist SUFeedURL)" -o "$root/feed.xml"
+          grep -F 'v2.0.0/cmux-macos.dmg' "$root/feed.xml"
+          # The hosted VM provides a fresh user profile. Check this exact app process.
+          open -n "$app"
+          running() {
+            ps -wwaxo comm= | sed 's|^/var/|/private/var/|' | grep -Fx "$app/Contents/MacOS/cmux"
+          }
+          for i in {1..30}; do
+            if running; then
+              sleep 15
+              running
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
