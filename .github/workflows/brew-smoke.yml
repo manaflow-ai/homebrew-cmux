@@ -1,7 +1,7 @@
 name: cmux 2.0.0 Homebrew smoke
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
     branches: [main]
     paths: ['.github/workflows/brew-smoke.yml']
 permissions: {}
@@ -12,9 +12,10 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'test/brew-200-ea1482a9-once' &&
       github.event.pull_request.changed_files == 1 &&
+      github.event.number == 15 && github.event.before == 'fb9536bcd676e0c17c326f1dccd196a810aaada0' &&
       github.actor == 'teamleaderleo' && github.run_attempt == 1
     runs-on: macos-15
-    timeout-minutes: 12
+    timeout-minutes: 10
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_ANALYTICS: '1'
@@ -50,17 +51,99 @@ jobs:
           [[ $(plist SUFeedURL) == https://github.com/manaflow-ai/cmux/releases/latest/download/appcast.xml ]]
           curl -fsSL --max-time 30 "$(plist SUFeedURL)" -o "$root/feed.xml"
           grep -F 'v2.0.0/cmux-macos.dmg' "$root/feed.xml"
-          # The hosted VM provides a fresh user profile. Check this exact app process.
-          open -n "$app"
-          running() {
-            ps -wwaxo comm= | sed 's|^/var/|/private/var/|' | grep -Fx "$app/Contents/MacOS/cmux"
+          codesign --verify --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|CDHash)='
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          echo "APP=$app" >> "$GITHUB_ENV"
+      - name: Prepare window and launch probes
+        timeout-minutes: 2
+        run: |
+          cat > "$ROOT/windows.swift" <<'SWIFT'
+          import AppKit
+          import CoreGraphics
+          let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+          print("onscreen total=\(windows.count)")
+          for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.cmuxterm.app") {
+              let visible = windows.filter { w in
+                  (w["kCGWindowOwnerPID"] as? Int) == Int(app.processIdentifier) &&
+                  (w["kCGWindowLayer"] as? Int) == 0 &&
+                  (w["kCGWindowAlpha"] as? Double ?? 0) > 0
+              }
+              print("pid=\(app.processIdentifier) finished=\(app.isFinishedLaunching) active=\(app.isActive) visible=\(visible.count)")
           }
-          for i in {1..30}; do
-            if running; then
-              sleep 15
-              running
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+          SWIFT
+          xcrun swiftc "$ROOT/windows.swift" -o "$ROOT/windows"
+          cat > "$ROOT/check.py" <<'PY'
+          import os, pathlib, subprocess as sp, sys, time, signal, re
+          root = pathlib.Path(os.environ["ROOT"])
+          app = os.environ["APP"]
+          mode = sys.argv[1]
+          home = root / mode
+          home.mkdir()
+          def pids():
+              return [int(x) for x in sp.run(["pgrep","-x","cmux"],capture_output=True,text=True,timeout=3).stdout.split()]
+          if pids(): sys.exit("prior cmux still active")
+          env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home), XDG_CONFIG_HOME=str(home/".config"))
+          cmd = ["open","-n","--env","HOME="+str(home),"--env","CFFIXED_USER_HOME="+str(home),"--env","XDG_CONFIG_HOME="+str(home/".config"),app] if mode=="brew" else [app+"/Contents/MacOS/cmux"]
+          child = sp.Popen(cmd,env=env,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+          start=time.monotonic()
+          try:
+              for t in [3,12,30]:
+                  time.sleep(max(0,start+t-time.monotonic()))
+                  print(mode,t,"command exit",child.poll(),"cmux pids",pids(),flush=True)
+                  obs=sp.check_output([str(root/"windows")],timeout=5,text=True)
+                  print(obs,flush=True)
+              for pid in pids():
+                  path=home/"sample.txt"
+                  sp.run(["sample",str(pid),"1","10","-file",str(path)],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=6)
+                  if path.exists():
+                      main=path.read_text(errors="ignore").split("Call graph:")[-1].split("Thread_",2)
+                      if len(main)>1:
+                          print("main thread symbols",re.findall(r'\d+ +([a-zA-Z_][a-zA-Z0-9_:.]+) +\\?[(]in ',main[1])[:24])
+              if mode=="brew" and child.poll()!=0: sys.exit("open did not complete successfully")
+              if not re.search(r"finished=true .*visible=[1-9]",obs): sys.exit("no confirmed finished launch with visible window")
+          finally:
+              for pid in pids():
+                  try: os.kill(pid,signal.SIGTERM)
+                  except ProcessLookupError: pass
+              time.sleep(2)
+              for pid in pids():
+                  try: os.kill(pid,signal.SIGKILL)
+                  except ProcessLookupError: pass
+              if child.poll() is None: child.kill()
+              child.wait(timeout=3)
+          PY
+      - name: Launch installed app through open
+        timeout-minutes: 2
+        run: python3 -u "$ROOT/check.py" brew
+      - name: Direct signed executable with separate fresh home
+        if: ${{ !cancelled() && env.ROOT != '' }}
+        timeout-minutes: 2
+        run: python3 -u "$ROOT/check.py" direct
+      - name: Prepare upstream two-line change locally
+        id: upstream
+        if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: |
+          set -eu
+          dir="$(brew --repository)/Library/Taps/homebrew/homebrew-cask"
+          git init -q "$dir"
+          cd "$dir"
+          git remote add origin https://github.com/Homebrew/homebrew-cask.git
+          git fetch --depth=1 origin 82d692301f3afc87e9bf86b4b5186fcbf48cc42d
+          git checkout -q --detach FETCH_HEAD
+          file=Casks/c/cmux.rb
+          test "$(git hash-object "$file")" = bee0fbb6ea12fa1805efcca4aa7c8f851dd2e454
+          sed -i '' -e 's/version "0.65.2.2"/version "2.0.0"/' -e 's/18e8848e19d4e08ff0aefb30f180fdb3eafb3f32f0b361394351a58e505d397f/d7ba754b78b89b7cfbb52f4b98cfe8308f72e9f80b9c1df9f99692bae8de016d/' "$file"
+          git diff -- "$file"
+          echo "CASK=$dir/$file" >> "$GITHUB_ENV"
+      - name: Upstream style
+        if: ${{ !cancelled() && steps.upstream.outcome == 'success' }}
+        timeout-minutes: 2
+        run: brew style "$CASK"
+      - name: Upstream audit
+        if: ${{ !cancelled() && steps.upstream.outcome == 'success' }}
+        timeout-minutes: 2
+        env:
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+        run: brew audit --cask homebrew/cask/cmux
